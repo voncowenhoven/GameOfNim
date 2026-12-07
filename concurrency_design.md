@@ -21,7 +21,9 @@ See fsm_specification.md for more details on the lifecycle of the game. In parti
    - ConnectionResetError, BrokenPipeError, ConnectionAbortedError, or TimeoutError is raised
    - the server sends a fatal ERROR, such as MESSAGE_TOO_BIG when a line exceeds 4096 bytes
 
-   In every case the worker runs the same cleanup. It acquires worldLock, frees its slot, and removes its socket from the client list. If a round was in progress, it records the remaining player as the winner and sends that player GAME_OVER with reason FORFEIT and rematchAvailable false. The game then goes through CLEANUP back to WAITING_FOR_PLAYERS, and the remaining player is moved back to the lobby as PLAYER_1 and sent LOBBY_WAIT. After releasing the lock, the worker calls shutdown() and close() on its socket and the thread returns.
+   In every case the worker acquires worldLock and frees its socket slot. What happens next depends on how the session ended. If the connection dropped abruptly (EOF or a socket error rather than DISCONNECT) while a round was in progress, the server keeps the board, scores, turn, and the player's name, marks the player TEMPORARILY_DISCONNECTED, moves to WAITING_FOR_RECONNECT, and tells the remaining player with OPPONENT_DISCONNECTED. Otherwise, if a round was in progress, it records the remaining player as the winner and sends that player GAME_OVER with reason FORFEIT and rematch_available false. The game then goes through CLEANUP back to WAITING_FOR_PLAYERS, and the remaining player is sent LOBBY_WAIT. After releasing the lock, the worker calls shutdown() and close() on its socket and the thread returns.
+
+6. Reconnection: A returning player's new socket gets a fresh worker thread like any other connection. Its CONNECT carries the same name, so the worker, inside worldLock, attaches the socket to the held seat and sends STATE_RESUME. The grace deadline is checked by the acceptance thread on each one-second accept tick, so the grace period adds no extra threads.
 
 Capacity: The server runs at most three threads at a time: the acceptance thread and two worker threads. Additional connections are rejected by the acceptance thread without ever spawning a worker, so the number of threads is fixed no matter how many clients try to connect. This hopefully prevents connecting clients from effectively DoSing the server.
 
@@ -35,6 +37,7 @@ The following variables are shared between both players:
 - Player slots
 - Rematch votes
 - Who moves first between rounds
+- Player names, the TEMPORARILY_DISCONNECTED player, and the grace period deadline
 
 # Locks
 For simplicity's sake, there will be one lock (worldLock = threading.Lock()) that guards all the shared variables listed above. This will prevent any deadlocks from happening and keep multithreading nightmares from occurring. I personally appreciate that this is not really using the full power of multithreading but if you've ever tried to write a multithreaded app in C/C++ you know how much of a horrific travesty it can be trying to get processes to play nice.
@@ -52,7 +55,8 @@ Every state mentioned here happens between acquiring and releasing worldLock:
 - SCORE: If the move took the last stone, the mover's score is incremented and GAME_OVER is broadcast before the lock is released, so no other message can be handled between the winning move and the score update.
 - CONNECT: Assigns a player slot if the server is not already full.
 - REMATCH: If both players have voted for a rematch, the board is reset.
-- DISCONNECT: If any player disconnects at any time, the round ends, and the remaining player (if any) is told that the other player forfeited.
+- DISCONNECT: A deliberate DISCONNECT ends the round, and the remaining player (if any) is told that the other player forfeited. An abrupt drop mid-round instead pauses the match and holds the seat for 60 seconds.
+- RECONNECT: Matching the returning name to the held seat, reattaching the new socket, and sending STATE_RESUME happen in one critical section, so no move or grace expiry can land between them.
 
 # Race Conditions
 The main race is two moves being processed for the same turn. Suppose PLAYER_1 sends a MOVE and, at nearly the same moment, PLAYER_2 sends a MOVE (or PLAYER_1 sends a second MOVE). Without a lock, both worker threads could read activePlayer as PLAYER_1, both could pass the turn check, and both could subtract from the stacks before either one switched the turn. The board could then contain two moves for a single turn or otherwise have some insane invalid board state (negative stack size, etc.) 
@@ -62,7 +66,8 @@ Putting every check inside a singular critical section masively lowers the chanc
 The same reasoning covers the other shared variables:
 - Player slots: two clients accepted back to back could both see a free PLAYER_2 slot. Reserving slots under the lock prevents this.
 - Rematch votes: both players could vote at the same moment, and each thread could see only its own vote and never start the new round. Recording the vote and checking for two accepts in one critical section means exactly one thread sees both votes and starts the round.
-- Disconnect during a move: a player could disconnect while the other player's move is being processed. Because teardown also takes the lock, it waits until the move and its broadcast finish, and then sends the forfeit.
+- Disconnect during a move: a player could disconnect while the other player's move is being processed. Because teardown also takes the lock, it waits until the move and its broadcast finish, and then sends the forfeit (or pauses the match).
+- Reconnect against grace expiry: the acceptance thread's deadline check and the returning player's worker both take worldLock. Whichever gets it first wins. If the reattach wins, the deadline is cleared and the check does nothing. If the expiry wins, the match is already over and the returning player simply joins the lobby as a new player.
 
 # Broadcast Flow
 Broadcasts are sent while holding worldLock. broadcast() calls sendall() on PLAYER_1's socket and then on PLAYER_2's socket before the critical section ends.
@@ -85,7 +90,8 @@ Scores are stored in server memory as a simple dictionary, scores = {"PLAYER_1":
 - When a legal MOVE takes the last stone, the mover's score is incremented in the same critical section as the move.
 - On a forfeit, the remaining player is reported as the winner in GAME_OVER.
 - When both players accept a REMATCH, the stacks are reset (or randomized with --random), the first mover alternates, and scores carry over.
-- When a match ends (a REMATCH decline or a disconnect), scores are reset to zero during CLEANUP so the next pair of players starts fresh.
+- While a player is TEMPORARILY_DISCONNECTED, scores are left untouched and are sent back to them in STATE_RESUME.
+- When a match ends (a REMATCH decline, a deliberate disconnect, or a grace period that runs out), scores are reset to zero during CLEANUP so the next pair of players starts fresh.
 
 Clients never keep their own score. Every STATE_UPDATE and every GAME_OVER includes the full scores object, so the leaderboard on each client is always the server's copy. When a round ends, the server broadcasts STATE_UPDATE (final board, activePlayer null) and then GAME_OVER (winner, reason, scores, rematchAvailable) to both clients inside the same critical section as the score increment, so both clients receive the updated scores before any other message is processed.
 

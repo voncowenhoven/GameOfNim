@@ -13,6 +13,7 @@ SERVER = "SERVER"
 ROLES = (PLAYER_1, PLAYER_2)
 
 MAX_MESSAGE_BYTES = 4096
+MAX_NAME_LENGTH = 32
 
 CONNECT = "CONNECT"
 LOBBY_WAIT = "LOBBY_WAIT"
@@ -23,6 +24,9 @@ ERROR = "ERROR"
 DISCONNECT = "DISCONNECT"
 GAME_OVER = "GAME_OVER"
 REMATCH = "REMATCH"
+STATE_RESUME = "STATE_RESUME"
+OPPONENT_DISCONNECTED = "OPPONENT_DISCONNECTED"
+OPPONENT_RECONNECTED = "OPPONENT_RECONNECTED"
 
 MALFORMED_MESSAGE = "MALFORMED_MESSAGE"
 OUT_OF_TURN = "OUT_OF_TURN"
@@ -30,9 +34,12 @@ INVALID_MOVE = "INVALID_MOVE"
 WRONG_STATE = "WRONG_STATE"
 LOBBY_FULL = "LOBBY_FULL"
 MESSAGE_TOO_BIG = "MESSAGE_TOO_BIG"
+NAME_TAKEN = "NAME_TAKEN"
 
 LAST_OBJECT_TAKEN = "LAST_OBJECT_TAKEN"
 FORFEIT = "FORFEIT"
+
+TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
 
 
 class ProtocolError(ValueError):
@@ -108,6 +115,21 @@ def port_number(text):
     if port < 1 or port > 65535:
         raise argparse.ArgumentTypeError("Port must be 1 to 65535.")
     return port
+
+
+def is_valid_name(name):
+    """Return True for a non-blank player name of at most 32 characters."""
+    if not isinstance(name, str):
+        return False
+    return 0 < len(name.strip()) and len(name) <= MAX_NAME_LENGTH
+
+
+def player_name(text):
+    """argparse type: a player alias the server can recognize on return."""
+    if not is_valid_name(text):
+        raise argparse.ArgumentTypeError(
+            f"Name must be 1 to {MAX_NAME_LENGTH} characters.")
+    return text
 
 
 class LineReader:

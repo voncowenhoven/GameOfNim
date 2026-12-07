@@ -8,8 +8,9 @@ import sys
 
 from protocol import (
     CONNECT, DISCONNECT, ERROR, FORFEIT, GAME_OVER, GAME_START,
-    LAST_OBJECT_TAKEN, LOBBY_WAIT, MOVE, REMATCH, STATE_UPDATE,
-    LineReader, PeerClosed, ProtocolError, decode_line, port_number,
+    LAST_OBJECT_TAKEN, LOBBY_WAIT, MOVE, OPPONENT_DISCONNECTED,
+    OPPONENT_RECONNECTED, REMATCH, STATE_RESUME, STATE_UPDATE, LineReader,
+    PeerClosed, ProtocolError, decode_line, player_name, port_number,
     send_message,
 )
 
@@ -31,6 +32,8 @@ def parse_args():
                         help="server DNS hostname, e.g. server.conover.edu")
     parser.add_argument("-p", "--port", type=port_number, required=True,
                         help="server port")
+    parser.add_argument("-n", "--name", type=player_name, required=True,
+                        help="player alias; reuse it to rejoin after a drop")
     return parser.parse_args()
 
 
@@ -172,6 +175,23 @@ def print_game_over(payload, my_role):
     print(DIVIDER)
 
 
+def print_resume(payload):
+    """Print the banner shown when a dropped player rejoins their match."""
+    print(f"\n{DIVIDER}")
+    print(f"  RESUMED: you are back as {payload['your_role']} "
+          f"vs {payload['opponent']}")
+    print("  Board, scores, and turn restored from the server.")
+    print(DIVIDER)
+
+
+def print_opponent_away(payload):
+    """Print the notice shown when the opponent drops mid-round."""
+    print(f"\n[PAUSED] {payload['player']} ({payload['name']}) is "
+          f"{payload['status']}.")
+    print(f"  Holding the game for {payload['grace_seconds']}s "
+          "while they reconnect...")
+
+
 def ask_yes_no(question):
     """Prompt until the player answers y or n."""
     while True:
@@ -186,8 +206,9 @@ def ask_yes_no(question):
 class NimClient:
     """One player's connection and the latest state the server sent."""
 
-    def __init__(self, sock):
+    def __init__(self, sock, name):
         self.sock = sock
+        self.name = name
         self.reader = LineReader(sock)
         self.role = None
         self.active_player = None
@@ -197,11 +218,14 @@ class NimClient:
             STATE_UPDATE: self.on_state_update,
             ERROR: self.on_error,
             GAME_OVER: self.on_game_over,
+            STATE_RESUME: self.on_state_resume,
+            OPPONENT_DISCONNECTED: self.on_opponent_disconnected,
+            OPPONENT_RECONNECTED: self.on_opponent_reconnected,
         }
 
     def run(self):
         """Join the game and react to server messages forever."""
-        self.send(CONNECT, {})
+        self.send(CONNECT, {"name": self.name})
         while True:
             self.handle_line(self.reader.next_line())
 
@@ -235,6 +259,22 @@ class NimClient:
         print_state(payload, self.role)
         if self.active_player == self.role:
             self.take_turn()
+
+    def on_state_resume(self, payload):
+        """Take back our role and pick up the match where it stopped."""
+        self.role = payload["your_role"]
+        print_resume(payload)
+        self.on_state_update(payload)
+
+    def on_opponent_disconnected(self, payload):
+        """Stop prompting for moves until the opponent returns."""
+        self.active_player = None
+        print_opponent_away(payload)
+
+    def on_opponent_reconnected(self, payload):
+        """Announce the opponent's return; a STATE_UPDATE follows."""
+        print(f"\n[RESUMED] {payload['player']} ({payload['name']}) "
+              "is back.")
 
     def on_error(self, payload):
         """Show a server error; exit if fatal, retry the turn if not."""
@@ -283,6 +323,11 @@ class NimClient:
             pass
         self.leave("You left the game.")
 
+    def drop(self):
+        """Close the socket without DISCONNECT so the server holds our seat."""
+        self.leave(f"\nConnection dropped. Rerun with --name {self.name} "
+                   "to resume.", 1)
+
     def leave(self, message, status=0):
         """Close the socket, print a farewell, and exit."""
         self.sock.close()
@@ -295,10 +340,12 @@ def main():
     args = parse_args()
     server_ip = resolve_server(args.hostname)
     print(f"Resolved {args.hostname} to {server_ip}")
-    client = NimClient(connect_to_server(server_ip, args.port))
+    client = NimClient(connect_to_server(server_ip, args.port), args.name)
     try:
         client.run()
-    except (KeyboardInterrupt, EOFError):
+    except KeyboardInterrupt:
+        client.drop()
+    except EOFError:
         client.quit()
     except PeerClosed:
         client.leave("The server closed the connection.")

@@ -8,6 +8,7 @@ import argparse
 import socket
 import sys
 import threading
+import time
 from enum import Enum
 
 from nim_game import apply_move, is_board_empty, move_error, new_stacks
@@ -15,16 +16,18 @@ from nim_game import other_player
 from protocol import (
     CONNECT, DISCONNECT, ERROR, FORFEIT, GAME_OVER, GAME_START,
     INVALID_MOVE, LAST_OBJECT_TAKEN, LOBBY_FULL, LOBBY_WAIT,
-    MALFORMED_MESSAGE, MESSAGE_TOO_BIG, MOVE, OUT_OF_TURN, PLAYER_1,
-    PLAYER_2, REMATCH, ROLES, SERVER, STATE_UPDATE, WRONG_STATE,
-    LineReader, MessageTooBig, ProtocolError, decode_line, port_number,
-    send_message,
+    MALFORMED_MESSAGE, MESSAGE_TOO_BIG, MOVE, NAME_TAKEN,
+    OPPONENT_DISCONNECTED, OPPONENT_RECONNECTED, OUT_OF_TURN, PLAYER_1,
+    PLAYER_2, REMATCH, ROLES, SERVER, STATE_RESUME, STATE_UPDATE,
+    TEMPORARILY_DISCONNECTED, WRONG_STATE, LineReader, MessageTooBig,
+    ProtocolError, decode_line, is_valid_name, port_number, send_message,
 )
 
 LISTEN_HOST = "0.0.0.0"
 LISTEN_BACKLOG = 5
 SOCKET_TIMEOUT_SECONDS = 10
 ACCEPT_TICK_SECONDS = 1.0
+GRACE_SECONDS = 60
 LOBBY_MESSAGE = "Waiting for an opponent..."
 
 
@@ -35,8 +38,13 @@ class State(Enum):
     WAITING_FOR_PLAYERS = "WAITING_FOR_PLAYERS"
     GAME_START = "GAME_START"
     PLAYER_TURN = "PLAYER_TURN"
+    WAITING_FOR_RECONNECT = "WAITING_FOR_RECONNECT"
     GAME_OVER = "GAME_OVER"
     CLEANUP = "CLEANUP"
+
+
+ROUND_STATES = (State.PLAYER_TURN, State.WAITING_FOR_RECONNECT)
+MATCH_STATES = ROUND_STATES + (State.GAME_OVER,)
 
 
 class ClientLeft(Exception):
@@ -102,7 +110,10 @@ class NimServer:
         self.world_lock = threading.Lock()
         self.state = State.INIT
         self.sockets = {PLAYER_1: None, PLAYER_2: None}
+        self.names = {PLAYER_1: None, PLAYER_2: None}
         self.connected = set()
+        self.away_role = None
+        self.grace_deadline = None
         self.stacks = new_stacks(randomize)
         self.active_player = None
         self.last_move = None
@@ -134,6 +145,7 @@ class NimServer:
     def accept_loop(self, listener):
         """Hand every new connection to admit_client."""
         while True:
+            self.expire_grace()
             try:
                 conn, address = listener.accept()
             except TimeoutError:
@@ -165,6 +177,7 @@ class NimServer:
     def run_worker(self, conn, role):
         """Serve one client from handshake to teardown."""
         reader = LineReader(conn)
+        drop_error = None
         try:
             self.await_connect(reader, role)
             self.receive_loop(reader, role)
@@ -175,32 +188,101 @@ class NimServer:
         except ClientLeft as reason:
             log(f"{role} left: {reason}")
         except OSError as error:
-            log(f"{role} dropped: {type(error).__name__}")
+            drop_error = type(error).__name__
+            log(f"{role} dropped: {drop_error} ({error})")
         finally:
-            self.teardown(conn, role)
+            self.teardown(conn, role, drop_error)
 
     def await_connect(self, reader, role):
-        """Require CONNECT as the first message, then register the player."""
+        """Require CONNECT with a player name, then register the player."""
         try:
             message = decode_line(reader.next_line())
         except ProtocolError:
-            message = {"msg_type": None}
+            message = {"msg_type": None, "payload": {}}
         if message["msg_type"] != CONNECT:
             self.reply_error(role, WRONG_STATE,
                              "The first message must be CONNECT.", True)
             raise ClientLeft("handshake failed")
-        self.register_player(role)
+        name = message["payload"].get("name")
+        if not is_valid_name(name):
+            self.reply_error(role, MALFORMED_MESSAGE,
+                             "CONNECT needs a player name.", True)
+            raise ClientLeft("handshake had no valid name")
+        self.register_player(role, name)
 
-    def register_player(self, role):
-        """Mark the player connected and start a round once both are in."""
+    def register_player(self, role, name):
+        """Admit a new player, or reattach a returning one to their match."""
         with self.world_lock:
+            self.check_admission_locked(role, name)
+            self.names[role] = name
             self.connected.add(role)
-            log(f"{role} joined")
+            if self.state == State.WAITING_FOR_RECONNECT:
+                self.resume_match_locked(role)
+                return
+            log(f"{role} ({name}) joined")
             if len(self.connected) < len(ROLES):
                 self.send_to_locked(role, LOBBY_WAIT,
                                     {"message": LOBBY_MESSAGE})
                 return
             self.start_round_locked()
+
+    def check_admission_locked(self, role, name):
+        """Send a fatal ERROR and end the session if the name cannot join."""
+        problem = self.admission_problem_locked(role, name)
+        if problem is None:
+            return
+        code, text = problem
+        self.send_to_locked(role, ERROR, error_payload(code, text, True))
+        raise ClientLeft(text)
+
+    def admission_problem_locked(self, role, name):
+        """Return (code, message) explaining why a name is refused, or None."""
+        paused = self.state == State.WAITING_FOR_RECONNECT
+        if paused and name != self.names[role]:
+            return LOBBY_FULL, "A paused match is waiting for its player."
+        if name == self.names[other_player(role)]:
+            return NAME_TAKEN, f"The name '{name}' is already in use."
+        return None
+
+    def resume_match_locked(self, role):
+        """Reattach a returning player and resend the preserved state."""
+        survivor = other_player(role)
+        log(f"{role} ({self.names[role]}) reconnected, socket reattached")
+        self.away_role = None
+        self.grace_deadline = None
+        self.set_state_locked(State.PLAYER_TURN)
+        self.send_to_locked(role, STATE_RESUME,
+                            self.resume_payload_locked(role))
+        log(f"Sent {STATE_RESUME} to {role}: {self.summary_locked()}")
+        self.send_to_locked(survivor, OPPONENT_RECONNECTED,
+                            {"player": role, "name": self.names[role]})
+        self.send_to_locked(survivor, STATE_UPDATE,
+                            self.state_payload_locked())
+
+    def hold_seat_locked(self, role, drop_error):
+        """Pause the match while a dropped player has time to return."""
+        self.away_role = role
+        self.grace_deadline = time.monotonic() + GRACE_SECONDS
+        self.set_state_locked(State.WAITING_FOR_RECONNECT)
+        log(f"{role} ({self.names[role]}) is {TEMPORARILY_DISCONNECTED} "
+            f"after {drop_error}")
+        log(f"Preserving {self.summary_locked()} for {GRACE_SECONDS}s")
+        self.send_to_locked(other_player(role), OPPONENT_DISCONNECTED, {
+            "player": role,
+            "name": self.names[role],
+            "status": TEMPORARILY_DISCONNECTED,
+            "grace_seconds": GRACE_SECONDS,
+        })
+
+    def expire_grace(self):
+        """Forfeit a dropped player whose grace period has run out."""
+        with self.world_lock:
+            if self.grace_deadline is None:
+                return
+            if time.monotonic() < self.grace_deadline:
+                return
+            log(f"{self.away_role} did not return within {GRACE_SECONDS}s")
+            self.release_survivor_locked(self.away_role)
 
     def receive_loop(self, reader, role):
         """Handle messages from this client until its session ends."""
@@ -234,6 +316,8 @@ class NimServer:
 
     def validate_move_locked(self, role, payload):
         """Return (code, message) describing a bad move, or None."""
+        if self.state == State.WAITING_FOR_RECONNECT:
+            return WRONG_STATE, "Paused until your opponent reconnects."
         if self.state != State.PLAYER_TURN:
             return WRONG_STATE, "No round is in progress."
         if role != self.active_player:
@@ -292,6 +376,7 @@ class NimServer:
         opponent_socket = self.sockets[opponent]
         self.cleanup_match_locked()
         self.sockets[opponent] = None
+        self.names[opponent] = None
         self.connected.discard(opponent)
         if opponent_socket is not None:
             shutdown_quietly(opponent_socket)
@@ -317,24 +402,35 @@ class NimServer:
         self.set_state_locked(State.PLAYER_TURN)
         self.broadcast_locked(STATE_UPDATE, self.state_payload_locked())
 
-    def teardown(self, conn, role):
-        """Free the player's slot, settle the match, close the socket."""
+    def teardown(self, conn, role, drop_error):
+        """Free or hold the player's slot, then close the socket."""
         with self.world_lock:
             # A declined rematch may have already handed this slot onward.
             if self.sockets[role] is conn:
-                self.sockets[role] = None
-                self.connected.discard(role)
-                self.release_survivor_locked(role)
+                self.release_slot_locked(role, drop_error)
         close_socket(conn)
         log(f"{role} disconnected")
+
+    def release_slot_locked(self, role, drop_error):
+        """Pause the match for an abrupt mid-round drop, else end it."""
+        was_playing = role in self.connected
+        self.sockets[role] = None
+        self.connected.discard(role)
+        if not was_playing:
+            return
+        if drop_error is not None and self.state == State.PLAYER_TURN:
+            self.hold_seat_locked(role, drop_error)
+            return
+        self.names[role] = None
+        self.release_survivor_locked(role)
 
     def release_survivor_locked(self, leaver):
         """Award a forfeit if mid-round and send the survivor to the lobby."""
         survivor = other_player(leaver)
-        if self.state == State.PLAYER_TURN:
+        if self.state in ROUND_STATES:
             payload = self.game_over_payload_locked(survivor, FORFEIT, False)
             self.send_to_locked(survivor, GAME_OVER, payload)
-        if self.state in (State.PLAYER_TURN, State.GAME_OVER):
+        if self.state in MATCH_STATES:
             self.cleanup_match_locked()
             self.send_to_locked(survivor, LOBBY_WAIT,
                                 {"message": LOBBY_MESSAGE})
@@ -342,6 +438,10 @@ class NimServer:
     def cleanup_match_locked(self):
         """Forget the finished match so the next pair starts fresh."""
         self.set_state_locked(State.CLEANUP)
+        if self.away_role is not None:
+            self.names[self.away_role] = None
+        self.away_role = None
+        self.grace_deadline = None
         self.scores = {PLAYER_1: 0, PLAYER_2: 0}
         self.first_turn = PLAYER_1
         self.active_player = None
@@ -389,6 +489,17 @@ class NimServer:
             "stacks": list(self.stacks),
             "first_turn": self.first_turn,
         }
+
+    def resume_payload_locked(self, role):
+        """Return the STATE_RESUME payload for a returning player."""
+        payload = self.game_start_payload_locked(role)
+        payload.update(self.state_payload_locked())
+        return payload
+
+    def summary_locked(self):
+        """Return the preserved match state as one log-friendly line."""
+        return (f"stacks={self.stacks} scores={self.scores} "
+                f"active={self.active_player}")
 
     def game_over_payload_locked(self, winner, reason, rematch_available):
         """Return the payload of a GAME_OVER message."""
