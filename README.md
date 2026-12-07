@@ -1,3 +1,5 @@
+Video: https://youtu.be/onBWCDCgxyA (was too big for Github, sorry)
+
 # Game of Nim (CS 457)
 
 A two-player, turn-based game of Nim played from the terminal over TCP. An authoritative Python server holds the game state and talks to two terminal clients using a custom newline-delimited JSON protocol. The project is deployed on a Cisco CML topology with one router (R1) acting as the default gateway, DHCP server, and DNS server for the client and server subnets.
